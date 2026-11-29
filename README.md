@@ -2,7 +2,7 @@
 
 Decentralized blob storage server with Nostr integration, supporting multiple protocols and advanced media processing capabilities.
 
-[![badge-light](https://apps.umbrel.com/badge-light.svg)](https://apps.umbrel.com/app/route96) <a href="https://github.com/Start9-Community/route96-startos"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/badges/start9-badge-dark.svg"><img src="docs/badges/start9-badge-light.svg" alt="Available on Start9" height="63"></picture></a>
+[![badge-light](https://apps.umbrel.com/badge-light.svg)](https://apps.umbrel.com/app/route96) <a href="https://github.com/Start9-Community/route96-startos"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/badges/start9-badge-dark.svg"><img src="docs/badges/start9-badge-light.svg" alt="Available on Start9" height="64"></picture></a>
 
 ## Core Features
 
