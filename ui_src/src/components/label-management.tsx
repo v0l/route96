@@ -2,6 +2,21 @@ import { useEffect, useState, useCallback } from "react";
 import { Route96, LabelDeletion } from "../upload/admin";
 import { EventPublisher } from "@snort/system";
 
+const canonicalTerm = (term: string) => {
+  const [scope, ...rest] = term.includes(":") ? term.split(":") : ["", term];
+  const parts = [
+    ...new Set(
+      rest
+        .join(":")
+        .split("+")
+        .map((p) => p.trim().toLowerCase())
+        .filter((p) => p),
+    ),
+  ].sort();
+  const body = parts.join("+");
+  return scope && body ? `${scope.trim()}:${body}` : body;
+};
+
 interface LabelModel {
   name: string;
   type: string;
@@ -91,7 +106,7 @@ function LabelFlagTerms({
   }, [dirty, onDirty]);
 
   const handleAddTerm = () => {
-    const trimmed = inputTerm.trim();
+    const trimmed = canonicalTerm(inputTerm);
     if (trimmed && !terms.includes(trimmed)) {
       setTerms([...terms, trimmed]);
       setInputTerm("");
@@ -255,7 +270,7 @@ function LabelDeleteTerms({
   }, [loadTerms]);
 
   const handleAddTerm = () => {
-    const trimmed = inputTerm.trim();
+    const trimmed = canonicalTerm(inputTerm);
     if (trimmed && !terms.includes(trimmed)) {
       setTerms([...terms, trimmed]);
       setInputTerm("");

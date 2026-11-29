@@ -140,7 +140,8 @@ label_flag_terms:
 
 # Delete automatically instead of only flagging. Same case-insensitive substring
 # match. Join terms with + to require a combination of labels ("beach+dog" needs
-# a label containing each part, each at the minimum confidence).
+# a label containing each part, each at the minimum confidence). The order of the
+# parts does not matter: "dog+beach" is the same term.
 # A hit needs a score of at least label_delete_min_confidence (default 0.8);
 # weaker hits are only flagged. Reviewed files are deleted too. The hash is banned,
 # so the same file cannot be uploaded again.

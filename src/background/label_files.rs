@@ -44,21 +44,21 @@ impl DeletePolicy {
 
 pub fn terms_for_model(terms: &[String], model: &str, moderates: bool) -> Vec<String> {
     let model = model.to_lowercase();
-    terms
-        .iter()
-        .filter_map(|t| {
-            let trimmed = t.trim();
-            match trimmed.split_once(':') {
-                Some((scope, rest)) if scope.trim().to_lowercase() == model => {
-                    Some(rest.trim().to_string())
-                }
-                Some(_) => None,
-                None if moderates => Some(trimmed.to_string()),
-                None => None,
-            }
-        })
-        .filter(|t| !t.is_empty())
-        .collect()
+    let mut out: Vec<String> = Vec::new();
+    for t in terms {
+        let trimmed = t.trim();
+        let rest = match trimmed.split_once(':') {
+            Some((scope, rest)) if scope.trim().to_lowercase() == model => rest,
+            Some(_) => continue,
+            None if moderates => trimmed,
+            None => continue,
+        };
+        let canonical = Database::canonical_term(rest);
+        if !canonical.is_empty() && !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    out
 }
 
 pub const TAXONOMY_MODEL_NAME: &str = "taxonomy-v1";
@@ -69,7 +69,7 @@ pub fn purge_scope(term: &str, models: &[LabelModelConfig]) -> (String, LabelMod
     let scoped = models.iter().map(|m| m.name.as_str()).find_map(|name| {
         lower
             .strip_prefix(&format!("{}:", name.to_lowercase()))
-            .map(|rest| (rest.trim().to_string(), LabelModelScope::Only(name.to_string())))
+            .map(|rest| (Database::canonical_term(rest), LabelModelScope::Only(name.to_string())))
     });
     if let Some(found) = scoped {
         return found;
@@ -82,7 +82,7 @@ pub fn purge_scope(term: &str, models: &[LabelModelConfig]) -> (String, LabelMod
     if !skip.iter().any(|m| m == TAXONOMY_MODEL_NAME) {
         skip.push(TAXONOMY_MODEL_NAME.to_string());
     }
-    (term.to_string(), LabelModelScope::Except(skip))
+    (Database::canonical_term(term), LabelModelScope::Except(skip))
 }
 
 pub(crate) struct DeleteMatch {
@@ -1023,6 +1023,65 @@ mod tests {
         assert!(Database::combination_match(&one, &terms, 0.8).is_none());
         let plain = vec!["gore".to_string()];
         assert!(Database::combination_match(&[("Gore".to_string(), 0.9)], &plain, 0.8).is_some());
+    }
+
+    #[test]
+    fn combination_term_is_order_independent() {
+        let labels = vec![("Beach".to_string(), 0.9), ("Dog".to_string(), 0.85)];
+        let ab = vec!["beach+dog".to_string()];
+        let ba = vec!["Dog + beach".to_string()];
+        let first = Database::combination_match(&labels, &ab, 0.8).unwrap();
+        let second = Database::combination_match(&labels, &ba, 0.8).unwrap();
+        assert_eq!((first.1.clone(), first.2), (second.1.clone(), second.2));
+        assert_eq!(second.1, "Beach, Dog");
+        let reversed = vec![("Dog".to_string(), 0.85), ("Beach".to_string(), 0.9)];
+        assert_eq!(Database::combination_match(&reversed, &ba, 0.8).unwrap().1, "Beach, Dog");
+    }
+
+    #[test]
+    fn terms_for_model_merges_reordered_combinations() {
+        let terms: Vec<String> = ["beach+dog", "Dog+Beach", "nsfw:b+a", "nsfw:a+b"]
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        assert_eq!(terms_for_model(&terms, "x", true), ["beach+dog"]);
+        assert_eq!(terms_for_model(&terms, "nsfw", false), ["a+b"]);
+    }
+
+    #[test]
+    fn purge_scope_canonicalises_combinations() {
+        let models: Vec<LabelModelConfig> = serde_json::from_value(serde_json::json!([
+            {"name": "tax2", "type": "taxonomy", "hf_repo": "v0l/route96-taxonomy"}
+        ]))
+        .unwrap();
+        assert_eq!(purge_scope("dog+beach", &models), purge_scope(" Beach + dog ", &models));
+        assert_eq!(purge_scope("tax2:dog+beach", &models), purge_scope("tax2:beach+dog", &models));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ROUTE96_TEST_DATABASE"]
+    async fn purge_combination_matches_the_same_in_either_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = test_store(dir.path());
+        let db = test_db().await;
+        let a = add_owned(&db, &fs, b"a", ReviewState::None).await;
+        let b = add_owned(&db, &fs, b"b", ReviewState::None).await;
+        for (id, label, model) in [(&a, "Beach", "m1"), (&a, "Dog", "m2"), (&b, "Dog", "m2")] {
+            db.add_file_label(id, &FileLabel::new(label.to_string(), model.to_string()))
+                .await
+                .unwrap();
+        }
+        let scope = LabelModelScope::Only("m2".to_string());
+        let (ab_term, _) = purge_scope("beach+dog", &[]);
+        let (ba_term, _) = purge_scope("dog+beach", &[]);
+        let ab = db.files_with_label_matching(&ab_term, &scope).await.unwrap();
+        let ba = db.files_with_label_matching(&ba_term, &scope).await.unwrap();
+        assert_eq!(ab, ba);
+        let all = LabelModelScope::Except(vec![]);
+        let ab = db.files_with_label_matching("beach+dog", &all).await.unwrap();
+        let ba = db.files_with_label_matching("dog+beach", &all).await.unwrap();
+        assert_eq!(ab.len(), 1);
+        assert_eq!(ab, ba);
     }
 
     async fn test_db() -> Database {

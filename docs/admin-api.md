@@ -40,7 +40,7 @@ List the authenticated user's own files with full metadata and download statisti
 | `page`      | int    | `0`       | Page number (zero-based)                                   |
 | `count`     | int    | `50`      | Results per page (max 5000)                                |
 | `mime_type` | string | —         | Filter by MIME type substring                              |
-| `label`     | string | —         | Files with labels containing this substring; `a+b` requires both |
+| `label`     | string | —         | Files with labels containing this substring; `a+b` requires both, in any order (`b+a` is the same) |
 | `sort`      | string | `created` | Sort column: `created`, `egress_bytes`, or `last_accessed` |
 | `order`     | string | `desc`    | Sort direction: `desc` or `asc`                            |
 
@@ -98,7 +98,7 @@ List all files (excluding banned).
 | `page`      | int    | `0`       | Page number (zero-based)                                   |
 | `count`     | int    | `50`      | Results per page (max 5000)                                |
 | `mime_type` | string | —         | Filter by MIME type substring                              |
-| `label`     | string | —         | Files with labels containing this substring; `a+b` requires both |
+| `label`     | string | —         | Files with labels containing this substring; `a+b` requires both, in any order (`b+a` is the same) |
 | `sort`      | string | `created` | Sort column: `created`, `egress_bytes`, or `last_accessed` |
 | `order`     | string | `desc`    | Sort direction: `desc` or `asc`                            |
 
@@ -482,7 +482,7 @@ Taxonomy labels describe an image and are not a moderation signal: flag terms, d
 
 ### `GET|PUT|DELETE /admin/label-delete-terms`
 
-Read, replace (`{ "terms": ["gore"] }`) or clear the terms that delete a file when the labeler applies a matching label (case-insensitive substring, score at least `label_delete_min_confidence`, default 0.8). Join parts with `+` to require a combination: `beach+dog` deletes only a file that has a label containing `beach` and a label containing `dog`, each scoring at least the minimum confidence (the audit confidence is the lowest of the parts). Reviewed files are deleted too and the hash is banned. `label_delete_dry_run` (default `true`) only records and flags matches.
+Read, replace (`{ "terms": ["gore"] }`) or clear the terms that delete a file when the labeler applies a matching label (case-insensitive substring, score at least `label_delete_min_confidence`, default 0.8). Join parts with `+` to require a combination (the order of the parts does not matter, `dog+beach` is the same term as `beach+dog`): `beach+dog` deletes only a file that has a label containing `beach` and a label containing `dog`, each scoring at least the minimum confidence (the audit confidence is the lowest of the parts). Reviewed files are deleted too and the hash is banned. `label_delete_dry_run` (default `true`) only records and flags matches.
 
 ### `GET /admin/label-deletions`
 

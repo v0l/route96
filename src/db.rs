@@ -705,25 +705,33 @@ impl Database {
     /// (case-insensitive substring match). Otherwise returns `ReviewState::None`.
     #[cfg(feature = "labels")]
     pub fn review_state_for_labels(labels: &[FileLabel], flag_terms: &[String]) -> ReviewState {
-        if flag_terms.is_empty() {
-            return ReviewState::None;
-        }
-        for label in labels {
-            let lower = label.label.to_lowercase();
-            for term in flag_terms {
-                if lower.contains(&term.to_lowercase()) {
-                    return ReviewState::LabelFlagged;
-                }
+        let lowered: Vec<String> = labels.iter().map(|l| l.label.to_lowercase()).collect();
+        for term in flag_terms {
+            let parts = Self::term_parts(term);
+            if !parts.is_empty()
+                && parts
+                    .iter()
+                    .all(|p| lowered.iter().any(|l| l.contains(p.as_str())))
+            {
+                return ReviewState::LabelFlagged;
             }
         }
         ReviewState::None
     }
 
     pub fn term_parts(term: &str) -> Vec<String> {
-        term.split('+')
+        let mut parts: Vec<String> = term
+            .split('+')
             .map(|p| p.trim().to_lowercase())
             .filter(|p| !p.is_empty())
-            .collect()
+            .collect();
+        parts.sort();
+        parts.dedup();
+        parts
+    }
+
+    pub fn canonical_term(term: &str) -> String {
+        Self::term_parts(term).join("+")
     }
 
     #[cfg(feature = "labels")]
@@ -2460,6 +2468,29 @@ mod tests {
     }
 
     #[test]
+    fn test_review_state_combination_is_order_independent() {
+        let labels = vec![make_label("Beach"), make_label("Dog")];
+        for term in ["beach+dog", "dog+beach", " Dog + beach "] {
+            let terms = vec![term.to_string()];
+            assert_eq!(
+                Database::review_state_for_labels(&labels, &terms),
+                ReviewState::LabelFlagged
+            );
+        }
+        let terms = vec!["beach+cat".to_string()];
+        assert_eq!(
+            Database::review_state_for_labels(&labels, &terms),
+            ReviewState::None
+        );
+    }
+
+    #[test]
+    fn test_canonical_term_sorts_and_dedupes() {
+        assert_eq!(Database::canonical_term(" Dog + beach+DOG "), "beach+dog");
+        assert_eq!(Database::canonical_term("gore"), "gore");
+    }
+
+    #[test]
     fn test_review_state_no_labels_no_terms() {
         let state = Database::review_state_for_labels(&[], &[]);
         assert_eq!(state, ReviewState::None);
@@ -2727,6 +2758,8 @@ mod user_list_tests {
         assert_eq!(find("beach+dog").await, 1);
         assert_eq!(find(" dog + cat ").await, 1);
         assert_eq!(find("beach+cat").await, 0);
+        assert_eq!(find("dog+beach").await, find("beach+dog").await);
+        assert_eq!(find("cat+dog").await, find("dog+cat").await);
     }
 
     #[tokio::test]
