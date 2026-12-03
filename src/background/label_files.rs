@@ -702,6 +702,8 @@ impl LabelFiles {
         model: &str,
         policy: &DeletePolicy,
     ) {
+        static GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = GUARD.lock().await;
         let file = match db.get_file(id).await {
             Ok(Some(f)) => f,
             Ok(None) => return,
@@ -1562,6 +1564,45 @@ mod tests {
         let rows = db.list_label_deletions(None, 0, 10).await.unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows.iter().filter(|r| !r.dry_run).count(), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ROUTE96_TEST_DATABASE"]
+    async fn two_models_in_one_run_write_one_audit_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = test_store(dir.path());
+        let db = test_db().await;
+        let id = add_owned(&db, &fs, b"combo concurrent", ReviewState::None).await;
+        let policy = combo(&["child+nsfw"], false);
+        let token = CancellationToken::new();
+        let a: Arc<Box<dyn MediaLabeler + Send + Sync>> =
+            Arc::new(Box::new(ModelLabeler("nsfw", Some(("nsfw", 0.9999)))));
+        let b: Arc<Box<dyn MediaLabeler + Send + Sync>> =
+            Arc::new(Box::new(ModelLabeler("qwen3.5", Some(("child", 0.92)))));
+        let _ = tokio::join!(
+            LabelFiles::run_batch(a, &db, &fs, &[], &policy, &token),
+            LabelFiles::run_batch(b, &db, &fs, &[], &policy, &token),
+        );
+        assert!(!fs.get(&id).exists());
+        assert_eq!(db.list_label_deletions(None, 0, 10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ROUTE96_TEST_DATABASE"]
+    async fn banned_file_is_left_alone_by_stored_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = test_store(dir.path());
+        let db = test_db().await;
+        let id = add_owned(&db, &fs, b"already banned", ReviewState::None).await;
+        for (l, m) in [("nsfw", "nsfw"), ("child", "qwen3.5")] {
+            db.add_file_label(&id, &stored(l, m, Some(0.95))).await.unwrap();
+        }
+        db.ban_file(&id).await.unwrap();
+        LabelFiles::apply_stored_delete(&db, &fs, &id, "nsfw", &combo(&["child+nsfw"], false)).await;
+        assert!(db.list_label_deletions(None, 0, 10).await.unwrap().is_empty());
+        let missing = vec![9u8; 32];
+        LabelFiles::apply_stored_delete(&db, &fs, &missing, "nsfw", &combo(&["child+nsfw"], false)).await;
+        assert!(db.list_label_deletions(None, 0, 10).await.unwrap().is_empty());
     }
 
     async fn add(db: &Database, fs: &FileStore, content: &[u8], state: ReviewState) -> Vec<u8> {

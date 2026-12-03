@@ -2245,6 +2245,9 @@ struct LabelSweepResult {
 }
 
 #[cfg(feature = "labels")]
+pub(crate) const SWEEP_LISTED_FILES_MAX: usize = 500;
+
+#[cfg(feature = "labels")]
 async fn admin_sweep_label_deletions(
     auth: Nip98Auth,
     AxumState(state): AxumState<Arc<AppState>>,
@@ -2260,8 +2263,10 @@ async fn admin_sweep_label_deletions(
         .await
     {
         Ok(hits) => {
+            let count = hits.len();
             let files: Vec<LabelSweepFile> = hits
                 .iter()
+                .take(SWEEP_LISTED_FILES_MAX)
                 .map(|h| LabelSweepFile {
                     file: hex::encode(&h.file),
                     term: h.term().to_string(),
@@ -2272,11 +2277,11 @@ async fn admin_sweep_label_deletions(
             log::warn!(
                 "Label delete sweep (dry_run={}): {} files matched",
                 dry_run,
-                files.len()
+                count
             );
             AdminResponse::success(LabelSweepResult {
                 dry_run,
-                count: files.len(),
+                count,
                 files,
             })
         }
@@ -2390,6 +2395,141 @@ mod tests {
             .find(|x| x.key == "label_delete_dry_run")
             .unwrap();
         assert_eq!(dry.value, serde_json::json!(false));
+    }
+
+    #[cfg(feature = "labels")]
+    #[tokio::test]
+    async fn label_sweep_endpoint_requires_admin_auth() {
+        use crate::file_stats::FileStatsTracker;
+        use crate::filesystem::FileStore;
+        use crate::whitelist::Whitelist;
+        use tokio::sync::RwLock;
+        use tower::ServiceExt;
+
+        let settings = Arc::new(RwLock::new(default_settings()));
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("mysql://user:pass@127.0.0.1:1/route96")
+            .unwrap();
+        let state = Arc::new(AppState {
+            fs: FileStore::new(settings.clone()),
+            db: Database::from_pool(pool),
+            config_path: String::new(),
+            settings,
+            wl: Arc::new(RwLock::new(Whitelist::default())),
+            file_stats: FileStatsTracker::new(),
+            #[cfg(feature = "payments")]
+            lnd: None,
+        });
+        let response = admin_routes()
+            .with_state(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/admin/label-deletions/sweep")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(feature = "labels")]
+    #[tokio::test]
+    #[ignore = "needs ROUTE96_TEST_DATABASE"]
+    async fn label_sweep_rejects_non_admin_and_lists_for_admin() {
+        use crate::file_stats::FileStatsTracker;
+        use crate::filesystem::FileStore;
+        use crate::whitelist::Whitelist;
+        use nostr::{EventBuilder, Keys, Kind};
+        use sqlx::Executor;
+        use tokio::sync::RwLock;
+
+        let url = std::env::var("ROUTE96_TEST_DATABASE").expect("set ROUTE96_TEST_DATABASE");
+        let name = format!("r96_sweep_{}", uuid::Uuid::new_v4().simple());
+        let root = Database::new(&url).await.unwrap();
+        root.pool
+            .execute(format!("create database {}", name).as_str())
+            .await
+            .unwrap();
+        let db = Database::new(&format!("{}/{}", url, name)).await.unwrap();
+        db.migrate().await.unwrap();
+
+        let mut s = default_settings();
+        s.label_delete_terms = Some(vec!["child+nsfw".to_string()]);
+        let settings = Arc::new(RwLock::new(s));
+        let state = Arc::new(AppState {
+            fs: FileStore::new(settings.clone()),
+            db: db.clone(),
+            config_path: String::new(),
+            settings,
+            wl: Arc::new(RwLock::new(Whitelist::default())),
+            file_stats: FileStatsTracker::new(),
+            #[cfg(feature = "payments")]
+            lnd: None,
+        });
+
+        let id = vec![5u8; 32];
+        db.add_file(
+            &FileUpload {
+                id: id.clone(),
+                size: 1,
+                mime_type: "image/png".to_string(),
+                created: chrono::Utc::now(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        for (l, m, c) in [("nsfw", "nsfw", 0.9999), ("child", "qwen3.5", 0.92)] {
+            db.add_file_label(&id, &crate::db::FileLabel::scored(l.to_string(), m.to_string(), c))
+                .await
+                .unwrap();
+        }
+
+        let auth_for = |keys: &Keys| Nip98Auth {
+            content_type: None,
+            content_length: None,
+            event: EventBuilder::new(Kind::HttpAuth, "")
+                .sign_with_keys(keys)
+                .unwrap(),
+        };
+        let user = Keys::generate();
+        db.upsert_user(&user.public_key().to_bytes().to_vec())
+            .await
+            .unwrap();
+        let denied = admin_sweep_label_deletions(
+            auth_for(&user),
+            AxumState(state.clone()),
+            Query(LabelSweepQuery { dry_run: None }),
+        )
+        .await;
+        assert!(matches!(denied, AdminResponse::GenericError(_)));
+
+        let admin = Keys::generate();
+        let admin_pk = admin.public_key().to_bytes().to_vec();
+        db.upsert_user(&admin_pk).await.unwrap();
+        sqlx::query("update users set is_admin = 1 where pubkey = ?")
+            .bind(&admin_pk)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let ok = admin_sweep_label_deletions(
+            auth_for(&admin),
+            AxumState(state.clone()),
+            Query(LabelSweepQuery { dry_run: None }),
+        )
+        .await;
+        let AdminResponse::Ok(Json(base)) = ok else {
+            panic!("admin sweep failed");
+        };
+        let data = base.data.unwrap();
+        assert_eq!(data.count, 1);
+        assert_eq!(data.files.len(), 1);
+        assert!(data.dry_run);
+        assert!(db.list_label_deletions(None, 0, 10).await.unwrap().is_empty());
     }
 
     #[tokio::test]
