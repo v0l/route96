@@ -484,6 +484,12 @@ Taxonomy labels describe an image and are not a moderation signal: flag terms, d
 
 Read, replace (`{ "terms": ["gore"] }`) or clear the terms that delete a file when the labeler applies a matching label (case-insensitive substring, score at least `label_delete_min_confidence`, default 0.8). Join parts with `+` to require a combination (the order of the parts does not matter, `dog+beach` is the same term as `beach+dog`): `beach+dog` deletes only a file that has a label containing `beach` and a label containing `dog`, each scoring at least the minimum confidence (the audit confidence is the lowest of the parts). Reviewed files are deleted too and the hash is banned. `label_delete_dry_run` (default `true`) only records and flags matches.
 
+The terms are checked after every label apply, against all labels stored for the file from every model, so a combination such as `child+nsfw` fires when its parts come from different models in different passes. A term prefixed with `model:` only counts labels of that model. Taxonomy labels are not counted unless named by a prefix. Stored labels with an unknown confidence (rows written before the `confidence` column existed) never trigger a live delete: they are recorded in `label_deletions` with `dry_run` set and reason `unknown confidence, dry run only`, and logged as dry run matches. No default confidence is assumed.
+
+### `POST /admin/label-deletions/sweep`
+
+Apply the delete terms to every existing file using all of its stored labels. Query `dry_run` (default `true`). The response has `dry_run`, `count` and `files` (hash, term, label, `unknown_confidence`). With `dry_run=true` nothing is written. With `dry_run=false` each match is audited and deleted, except files whose match relies on an unknown confidence, which are only recorded as dry run rows.
+
 ### `GET /admin/label-deletions`
 
 Audit rows (file hash, uploader pubkeys, term, label, model, confidence, reason). Query: `dry_run=true` lists files that would be deleted, `dry_run=false` the real deletions, `offset`, `limit` (max 500).

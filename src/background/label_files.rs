@@ -21,11 +21,19 @@ pub struct DeletePolicy {
     pub terms: Vec<String>,
     pub min_confidence: f32,
     pub dry_run: bool,
+    pub non_moderating: Vec<String>,
 }
 
 impl DeletePolicy {
     pub fn from_settings(s: &Settings) -> Self {
         Self {
+            non_moderating: s
+                .label_models
+                .iter()
+                .flatten()
+                .filter(|m| !m.moderates())
+                .map(|m| m.name.clone())
+                .collect(),
             terms: s.label_delete_terms.clone().unwrap_or_default(),
             min_confidence: s
                 .label_delete_min_confidence
@@ -40,6 +48,178 @@ impl DeletePolicy {
             ..self.clone()
         }
     }
+
+    fn skips_model(&self, model: &str) -> bool {
+        model == TAXONOMY_MODEL_NAME
+            || self
+                .non_moderating
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(model))
+    }
+}
+
+pub(crate) struct StoredHit {
+    pub(crate) hit: DeleteMatch,
+    pub(crate) unknown_confidence: bool,
+}
+
+type TermGroup = (Option<String>, Vec<String>);
+
+fn term_groups(policy: &DeletePolicy) -> Vec<TermGroup> {
+    let mut groups: Vec<TermGroup> = Vec::new();
+    for t in &policy.terms {
+        let trimmed = t.trim();
+        let (scope, rest) = match trimmed.split_once(':') {
+            Some((scope, rest)) => (Some(scope.trim().to_lowercase()), rest),
+            None => (None, trimmed),
+        };
+        let canonical = Database::canonical_term(rest);
+        if canonical.is_empty() {
+            continue;
+        }
+        match groups.iter_mut().find(|(s, _)| *s == scope) {
+            Some((_, terms)) => {
+                if !terms.contains(&canonical) {
+                    terms.push(canonical);
+                }
+            }
+            None => groups.push((scope, vec![canonical])),
+        }
+    }
+    groups
+}
+
+fn best_group_match(
+    groups: &[TermGroup],
+    labels: &[FileLabel],
+    policy: &DeletePolicy,
+    known_only: bool,
+) -> Option<DeleteMatch> {
+    let mut best: Option<DeleteMatch> = None;
+    for (scope, terms) in groups {
+        let scored: Vec<(String, f32)> = labels
+            .iter()
+            .filter(|l| match scope {
+                Some(s) => l.model.to_lowercase() == *s,
+                None => !policy.skips_model(&l.model),
+            })
+            .filter_map(|l| match l.confidence {
+                Some(c) if c >= policy.min_confidence => Some((l.label.clone(), c)),
+                Some(_) => None,
+                None if known_only => None,
+                None => Some((l.label.clone(), 0.0)),
+            })
+            .collect();
+        let min = if known_only {
+            policy.min_confidence
+        } else {
+            0.0
+        };
+        if let Some((term, label, confidence)) = Database::combination_match(&scored, terms, min)
+            && best.as_ref().is_none_or(|b| confidence > b.confidence)
+        {
+            best = Some(DeleteMatch {
+                term: term.clone(),
+                label,
+                confidence,
+                reason: None,
+            });
+        }
+    }
+    best
+}
+
+pub(crate) fn stored_match(labels: &[FileLabel], policy: &DeletePolicy) -> Option<StoredHit> {
+    let groups = term_groups(policy);
+    if let Some(hit) = best_group_match(&groups, labels, policy, true) {
+        return Some(StoredHit {
+            hit,
+            unknown_confidence: false,
+        });
+    }
+    let mut hit = best_group_match(&groups, labels, policy, false)?;
+    hit.reason = Some(format!(
+        "label:{} (unknown confidence, dry run only)",
+        hit.term
+    ));
+    Some(StoredHit {
+        hit,
+        unknown_confidence: true,
+    })
+}
+
+pub(crate) fn hit_model(labels: &[FileLabel], hit: &DeleteMatch) -> String {
+    hit.label
+        .split(", ")
+        .find_map(|name| labels.iter().find(|l| l.label == name))
+        .map(|l| l.model.clone())
+        .unwrap_or_default()
+}
+
+pub struct SweepHit {
+    pub file: Vec<u8>,
+    pub model: String,
+    pub(crate) stored: StoredHit,
+}
+
+impl SweepHit {
+    pub fn term(&self) -> &str {
+        &self.stored.hit.term
+    }
+
+    pub fn label(&self) -> &str {
+        &self.stored.hit.label
+    }
+
+    pub fn unknown_confidence(&self) -> bool {
+        self.stored.unknown_confidence
+    }
+}
+
+pub async fn sweep_stored_labels(
+    db: &Database,
+    policy: &DeletePolicy,
+) -> Result<Vec<SweepHit>, sqlx::Error> {
+    let mut hits = Vec::new();
+    let mut after: Vec<u8> = Vec::new();
+    loop {
+        let ids = db.files_with_stored_labels(&after, 500).await?;
+        let Some(last) = ids.last() else {
+            break;
+        };
+        after = last.clone();
+        let refs: Vec<&[u8]> = ids.iter().map(|i| i.as_slice()).collect();
+        let mut labels = db.get_file_labels_batch(&refs).await?;
+        for id in ids {
+            let file_labels = labels.remove(&id).unwrap_or_default();
+            if let Some(stored) = stored_match(&file_labels, policy) {
+                let model = hit_model(&file_labels, &stored.hit);
+                hits.push(SweepHit {
+                    file: id,
+                    model,
+                    stored,
+                });
+            }
+        }
+    }
+    Ok(hits)
+}
+
+pub async fn sweep_and_delete(
+    db: &Database,
+    fs: &FileStore,
+    policy: &DeletePolicy,
+    apply: bool,
+) -> Result<Vec<SweepHit>, sqlx::Error> {
+    let hits = sweep_stored_labels(db, policy).await?;
+    for h in &hits {
+        if !apply {
+            continue;
+        }
+        let live = !h.stored.unknown_confidence;
+        LabelFiles::auto_delete(db, fs, &h.file, &h.model, &h.stored.hit, !live).await;
+    }
+    Ok(hits)
 }
 
 pub fn terms_for_model(terms: &[String], model: &str, moderates: bool) -> Vec<String> {
@@ -304,6 +484,11 @@ impl LabelFiles {
         let model_name = labeler.name().to_string();
         let flag_terms = terms_for_model(label_flag_terms, &model_name, labeler.moderates());
         let label_flag_terms = flag_terms.as_slice();
+        let mut full = delete.clone();
+        if !labeler.moderates() && !full.non_moderating.contains(&model_name) {
+            full.non_moderating.push(model_name.clone());
+        }
+        let full_policy = &full;
         let delete = &delete.for_model(&model_name, labeler.moderates());
         if !delete.dry_run {
             Self::apply_pending(db, fs, &model_name, delete).await;
@@ -481,7 +666,6 @@ impl LabelFiles {
                 });
 
             let labels_only: Vec<FileLabel> = new_labels.iter().map(|(l, _)| l.clone()).collect();
-            let delete_hit = Self::delete_match(&new_labels, delete);
             let flagged = !labels_only.is_empty()
                 && (Database::review_state_for_labels(&labels_only, label_flag_terms)
                     == ReviewState::LabelFlagged
@@ -503,12 +687,41 @@ impl LabelFiles {
                 });
             }
 
-            if let Some(hit) = delete_hit {
-                Self::auto_delete(db, fs, &file.id, &model_name, &hit, delete.dry_run).await;
+            if !new_labels.is_empty() {
+                Self::apply_stored_delete(db, fs, &file.id, &model_name, full_policy).await;
             }
         }
 
         BatchResult::Processed { found, failed }
+    }
+
+    pub(crate) async fn apply_stored_delete(
+        db: &Database,
+        fs: &FileStore,
+        id: &Vec<u8>,
+        model: &str,
+        policy: &DeletePolicy,
+    ) {
+        let file = match db.get_file(id).await {
+            Ok(Some(f)) => f,
+            Ok(None) => return,
+            Err(e) => {
+                error!(
+                    "Label delete: failed to read labels of {}: {}",
+                    hex::encode(id),
+                    e
+                );
+                return;
+            }
+        };
+        if file.banned {
+            return;
+        }
+        let Some(stored) = stored_match(&file.labels, policy) else {
+            return;
+        };
+        let dry_run = policy.dry_run || stored.unknown_confidence;
+        Self::auto_delete(db, fs, id, model, &stored.hit, dry_run).await;
     }
 
     async fn apply_pending(db: &Database, fs: &FileStore, model: &str, delete: &DeletePolicy) {
@@ -716,6 +929,7 @@ mod tests {
             terms: terms.clone(),
             min_confidence: 0.8,
             dry_run: false,
+            ..Default::default()
         };
         LabelFiles::run_batch(labeler, db, fs, &terms, &delete, &CancellationToken::new()).await;
     }
@@ -816,6 +1030,7 @@ mod tests {
             terms: vec!["gore".to_string()],
             min_confidence: 0.8,
             dry_run,
+            ..Default::default()
         }
     }
 
@@ -1097,6 +1312,256 @@ mod tests {
         let db = Database::new(&format!("{}/{}", url, name)).await.unwrap();
         db.migrate().await.unwrap();
         db
+    }
+
+    struct ModelLabeler(&'static str, Option<(&'static str, f32)>);
+
+    impl MediaLabeler for ModelLabeler {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn label_exclude(&self) -> &[String] {
+            &[]
+        }
+
+        fn min_confidence(&self) -> f32 {
+            0.1
+        }
+
+        fn label_file(
+            &self,
+            _path: &Path,
+            _mime_type: &str,
+        ) -> Result<HashMap<String, f32>, LabelError> {
+            Ok(self
+                .1
+                .map(|(l, s)| HashMap::from([(l.to_string(), s)]))
+                .unwrap_or_default())
+        }
+    }
+
+    async fn pass(db: &Database, fs: &FileStore, labeler: ModelLabeler, policy: &DeletePolicy) {
+        let labeler: Arc<Box<dyn MediaLabeler + Send + Sync>> = Arc::new(Box::new(labeler));
+        LabelFiles::run_batch(labeler, db, fs, &[], policy, &CancellationToken::new()).await;
+    }
+
+    fn combo(terms: &[&str], dry_run: bool) -> DeletePolicy {
+        DeletePolicy {
+            terms: terms.iter().map(|t| t.to_string()).collect(),
+            min_confidence: 0.8,
+            dry_run,
+            ..Default::default()
+        }
+    }
+
+    fn stored(label: &str, model: &str, confidence: Option<f32>) -> FileLabel {
+        FileLabel {
+            confidence,
+            ..FileLabel::new(label.to_string(), model.to_string())
+        }
+    }
+
+    #[test]
+    fn stored_match_combines_labels_across_models() {
+        let labels = vec![
+            stored("nsfw", "nsfw", Some(0.9999)),
+            stored("child", "qwen3.5", Some(0.92)),
+        ];
+        let hit = stored_match(&labels, &combo(&["child+nsfw"], false)).unwrap();
+        assert!(!hit.unknown_confidence);
+        assert_eq!(hit.hit.term, "child+nsfw");
+        assert_eq!(hit.hit.label, "child, nsfw");
+        assert!((hit.hit.confidence - 0.92).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stored_match_null_confidence_is_unknown() {
+        let labels = vec![
+            stored("nsfw", "nsfw", None),
+            stored("child", "qwen3.5", Some(0.92)),
+        ];
+        let hit = stored_match(&labels, &combo(&["child+nsfw"], false)).unwrap();
+        assert!(hit.unknown_confidence);
+    }
+
+    #[test]
+    fn stored_match_scoped_term_counts_only_its_model() {
+        let labels = vec![
+            stored("nsfw", "nsfw", Some(0.99)),
+            stored("child", "qwen3.5", Some(0.92)),
+        ];
+        assert!(stored_match(&labels, &combo(&["qwen3.5:child+nsfw"], false)).is_none());
+        assert!(stored_match(&labels, &combo(&["qwen3.5:child"], false)).is_some());
+        assert!(stored_match(&labels, &combo(&["nsfw:child"], false)).is_none());
+    }
+
+    #[test]
+    fn stored_match_below_threshold_is_no_match() {
+        let labels = vec![
+            stored("nsfw", "nsfw", Some(0.99)),
+            stored("child", "qwen3.5", Some(0.5)),
+        ];
+        assert!(stored_match(&labels, &combo(&["child+nsfw"], false)).is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ROUTE96_TEST_DATABASE"]
+    async fn cross_model_combination_deletes_after_second_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = test_store(dir.path());
+        let db = test_db().await;
+        let id = add_owned(&db, &fs, b"combo", ReviewState::None).await;
+        let policy = combo(&["child+nsfw"], false);
+
+        pass(&db, &fs, ModelLabeler("nsfw", Some(("nsfw", 0.9999))), &policy).await;
+        assert!(fs.get(&id).exists());
+        assert!(db.list_label_deletions(None, 0, 10).await.unwrap().is_empty());
+
+        pass(&db, &fs, ModelLabeler("qwen3.5", Some(("child", 0.92))), &policy).await;
+        assert!(!fs.get(&id).exists());
+        assert!(db.get_file(&id).await.unwrap().unwrap().banned);
+        let rows = db.list_label_deletions(None, 0, 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "child, nsfw");
+        assert_eq!(rows[0].model, "qwen3.5");
+        assert_eq!(rows[0].term, "child+nsfw");
+        assert!(!rows[0].dry_run);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ROUTE96_TEST_DATABASE"]
+    async fn cross_model_combination_deletes_in_reverse_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = test_store(dir.path());
+        let db = test_db().await;
+        let id = add_owned(&db, &fs, b"combo reverse", ReviewState::None).await;
+        let policy = combo(&["child+nsfw"], false);
+
+        pass(&db, &fs, ModelLabeler("qwen3.5", Some(("child", 0.92))), &policy).await;
+        assert!(fs.get(&id).exists());
+        pass(&db, &fs, ModelLabeler("nsfw", Some(("nsfw", 0.9999))), &policy).await;
+        assert!(!fs.get(&id).exists());
+        let rows = db.list_label_deletions(None, 0, 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "child, nsfw");
+        assert_eq!(rows[0].model, "nsfw");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ROUTE96_TEST_DATABASE"]
+    async fn pass_adding_nothing_does_not_delete_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = test_store(dir.path());
+        let db = test_db().await;
+        let id = add_owned(&db, &fs, b"combo once", ReviewState::None).await;
+        let policy = combo(&["child+nsfw"], false);
+
+        pass(&db, &fs, ModelLabeler("nsfw", Some(("nsfw", 0.9999))), &policy).await;
+        pass(&db, &fs, ModelLabeler("qwen3.5", Some(("child", 0.92))), &policy).await;
+        pass(&db, &fs, ModelLabeler("other", None), &policy).await;
+        pass(&db, &fs, ModelLabeler("qwen3.5", Some(("child", 0.92))), &policy).await;
+        assert!(!fs.get(&id).exists());
+        assert_eq!(db.list_label_deletions(None, 0, 10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ROUTE96_TEST_DATABASE"]
+    async fn combination_dry_run_records_but_keeps_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = test_store(dir.path());
+        let db = test_db().await;
+        let id = add_owned(&db, &fs, b"combo dry", ReviewState::None).await;
+        let policy = combo(&["child+nsfw"], true);
+
+        pass(&db, &fs, ModelLabeler("nsfw", Some(("nsfw", 0.9999))), &policy).await;
+        pass(&db, &fs, ModelLabeler("qwen3.5", Some(("child", 0.92))), &policy).await;
+        assert!(fs.get(&id).exists());
+        assert!(!db.get_file(&id).await.unwrap().unwrap().banned);
+        let rows = db.list_label_deletions(None, 0, 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].dry_run);
+        assert_eq!(rows[0].label, "child, nsfw");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ROUTE96_TEST_DATABASE"]
+    async fn null_confidence_label_only_records_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = test_store(dir.path());
+        let db = test_db().await;
+        let id = add_owned(&db, &fs, b"combo null", ReviewState::None).await;
+        db.add_file_label(&id, &stored("nsfw", "nsfw", None))
+            .await
+            .unwrap();
+        let policy = combo(&["child+nsfw"], false);
+
+        pass(&db, &fs, ModelLabeler("qwen3.5", Some(("child", 0.92))), &policy).await;
+        assert!(fs.get(&id).exists());
+        assert!(!db.get_file(&id).await.unwrap().unwrap().banned);
+        let rows = db.list_label_deletions(None, 0, 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].dry_run);
+        assert!(rows[0].reason.contains("unknown confidence"));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ROUTE96_TEST_DATABASE"]
+    async fn scoped_term_counts_only_its_own_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = test_store(dir.path());
+        let db = test_db().await;
+        let id = add_owned(&db, &fs, b"combo scoped", ReviewState::None).await;
+        let policy = combo(&["qwen3.5:child+nsfw"], false);
+
+        pass(&db, &fs, ModelLabeler("nsfw", Some(("nsfw", 0.9999))), &policy).await;
+        pass(&db, &fs, ModelLabeler("qwen3.5", Some(("child", 0.92))), &policy).await;
+        assert!(fs.get(&id).exists());
+        assert!(db.list_label_deletions(None, 0, 10).await.unwrap().is_empty());
+
+        let id2 = add_owned(&db, &fs, b"combo scoped hit", ReviewState::None).await;
+        let policy = combo(&["qwen3.5:child"], false);
+        pass(&db, &fs, ModelLabeler("qwen3.5", Some(("child", 0.92))), &policy).await;
+        assert!(!fs.get(&id2).exists());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ROUTE96_TEST_DATABASE"]
+    async fn sweep_finds_existing_files_and_applies_on_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = test_store(dir.path());
+        let db = test_db().await;
+        let both = add_owned(&db, &fs, b"sweep both", ReviewState::None).await;
+        let one = add_owned(&db, &fs, b"sweep one", ReviewState::None).await;
+        let unknown = add_owned(&db, &fs, b"sweep unknown", ReviewState::None).await;
+        for (id, label, model, c) in [
+            (&both, "nsfw", "nsfw", Some(0.9999)),
+            (&both, "child", "qwen3.5", Some(0.92)),
+            (&one, "nsfw", "nsfw", Some(0.9999)),
+            (&unknown, "nsfw", "nsfw", None),
+            (&unknown, "child", "qwen3.5", Some(0.92)),
+        ] {
+            db.add_file_label(id, &stored(label, model, c)).await.unwrap();
+        }
+        let policy = combo(&["child+nsfw"], true);
+
+        let hits = sweep_and_delete(&db, &fs, &policy, false).await.unwrap();
+        let mut ids: Vec<Vec<u8>> = hits.iter().map(|h| h.file.clone()).collect();
+        ids.sort();
+        let mut want = vec![both.clone(), unknown.clone()];
+        want.sort();
+        assert_eq!(ids, want);
+        assert!(fs.get(&both).exists());
+        assert!(db.list_label_deletions(None, 0, 10).await.unwrap().is_empty());
+
+        let hits = sweep_and_delete(&db, &fs, &policy, true).await.unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(!fs.get(&both).exists());
+        assert!(fs.get(&unknown).exists());
+        assert!(fs.get(&one).exists());
+        let rows = db.list_label_deletions(None, 0, 10).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().filter(|r| !r.dry_run).count(), 1);
     }
 
     async fn add(db: &Database, fs: &FileStore, content: &[u8], state: ReviewState) -> Vec<u8> {

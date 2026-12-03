@@ -1780,6 +1780,7 @@ mod tests {
             terms: vec!["gore".to_string()],
             min_confidence: 0.8,
             dry_run: false,
+            ..Default::default()
         };
         LabelFiles::run_batch(
             labeler,

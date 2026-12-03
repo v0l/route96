@@ -108,6 +108,10 @@ pub fn admin_routes() -> Router<Arc<AppState>> {
             .route(
                 "/admin/label-deletions/purge",
                 get(admin_count_label_purge).post(admin_purge_label),
+            )
+            .route(
+                "/admin/label-deletions/sweep",
+                post(admin_sweep_label_deletions),
             );
     }
 
@@ -2215,6 +2219,69 @@ async fn admin_purge_label(
         log::warn!("Admin purge of label '{}' finished", term);
     });
     AdminResponse::success(count)
+}
+
+#[cfg(feature = "labels")]
+#[derive(Deserialize)]
+struct LabelSweepQuery {
+    dry_run: Option<bool>,
+}
+
+#[cfg(feature = "labels")]
+#[derive(Serialize)]
+struct LabelSweepFile {
+    file: String,
+    term: String,
+    label: String,
+    unknown_confidence: bool,
+}
+
+#[cfg(feature = "labels")]
+#[derive(Serialize)]
+struct LabelSweepResult {
+    dry_run: bool,
+    count: usize,
+    files: Vec<LabelSweepFile>,
+}
+
+#[cfg(feature = "labels")]
+async fn admin_sweep_label_deletions(
+    auth: Nip98Auth,
+    AxumState(state): AxumState<Arc<AppState>>,
+    Query(q): Query<LabelSweepQuery>,
+) -> AdminResponse<LabelSweepResult> {
+    if let Err(e) = require_admin(&auth, &state.db).await {
+        return AdminResponse::error(&e);
+    }
+    let dry_run = q.dry_run.unwrap_or(true);
+    let policy =
+        crate::background::label_files::DeletePolicy::from_settings(&state.settings().await);
+    match crate::background::label_files::sweep_and_delete(&state.db, &state.fs, &policy, !dry_run)
+        .await
+    {
+        Ok(hits) => {
+            let files: Vec<LabelSweepFile> = hits
+                .iter()
+                .map(|h| LabelSweepFile {
+                    file: hex::encode(&h.file),
+                    term: h.term().to_string(),
+                    label: h.label().to_string(),
+                    unknown_confidence: h.unknown_confidence(),
+                })
+                .collect();
+            log::warn!(
+                "Label delete sweep (dry_run={}): {} files matched",
+                dry_run,
+                files.len()
+            );
+            AdminResponse::success(LabelSweepResult {
+                dry_run,
+                count: files.len(),
+                files,
+            })
+        }
+        Err(e) => AdminResponse::error(&format!("Failed to sweep stored labels: {}", e)),
+    }
 }
 
 #[cfg(test)]

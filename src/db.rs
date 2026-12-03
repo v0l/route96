@@ -879,6 +879,23 @@ impl Database {
     }
 
     #[cfg(feature = "labels")]
+    pub async fn files_with_stored_labels(
+        &self,
+        after: &[u8],
+        limit: i64,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        sqlx::query_scalar(
+            "select distinct l.file from upload_labels l \
+             join uploads u on u.id = l.file \
+             where u.banned = false and l.file > ? order by l.file limit ?",
+        )
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    #[cfg(feature = "labels")]
     pub async fn populate_labels(&self, file: &mut FileUpload) -> Result<(), Error> {
         file.labels = self.get_file_labels(&file.id).await?;
         Ok(())
