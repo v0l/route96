@@ -2484,9 +2484,12 @@ mod tests {
         .await
         .unwrap();
         for (l, m, c) in [("nsfw", "nsfw", 0.9999), ("child", "qwen3.5", 0.92)] {
-            db.add_file_label(&id, &crate::db::FileLabel::scored(l.to_string(), m.to_string(), c))
-                .await
-                .unwrap();
+            db.add_file_label(
+                &id,
+                &crate::db::FileLabel::scored(l.to_string(), m.to_string(), c),
+            )
+            .await
+            .unwrap();
         }
 
         let auth_for = |keys: &Keys| Nip98Auth {
@@ -2529,7 +2532,12 @@ mod tests {
         assert_eq!(data.count, 1);
         assert_eq!(data.files.len(), 1);
         assert!(data.dry_run);
-        assert!(db.list_label_deletions(None, 0, 10).await.unwrap().is_empty());
+        assert!(
+            db.list_label_deletions(None, 0, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

@@ -1416,11 +1416,28 @@ mod tests {
         let id = add_owned(&db, &fs, b"combo", ReviewState::None).await;
         let policy = combo(&["child+nsfw"], false);
 
-        pass(&db, &fs, ModelLabeler("nsfw", Some(("nsfw", 0.9999))), &policy).await;
+        pass(
+            &db,
+            &fs,
+            ModelLabeler("nsfw", Some(("nsfw", 0.9999))),
+            &policy,
+        )
+        .await;
         assert!(fs.get(&id).exists());
-        assert!(db.list_label_deletions(None, 0, 10).await.unwrap().is_empty());
+        assert!(
+            db.list_label_deletions(None, 0, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
-        pass(&db, &fs, ModelLabeler("qwen3.5", Some(("child", 0.92))), &policy).await;
+        pass(
+            &db,
+            &fs,
+            ModelLabeler("qwen3.5", Some(("child", 0.92))),
+            &policy,
+        )
+        .await;
         assert!(!fs.get(&id).exists());
         assert!(db.get_file(&id).await.unwrap().unwrap().banned);
         let rows = db.list_label_deletions(None, 0, 10).await.unwrap();
@@ -1440,9 +1457,21 @@ mod tests {
         let id = add_owned(&db, &fs, b"combo reverse", ReviewState::None).await;
         let policy = combo(&["child+nsfw"], false);
 
-        pass(&db, &fs, ModelLabeler("qwen3.5", Some(("child", 0.92))), &policy).await;
+        pass(
+            &db,
+            &fs,
+            ModelLabeler("qwen3.5", Some(("child", 0.92))),
+            &policy,
+        )
+        .await;
         assert!(fs.get(&id).exists());
-        pass(&db, &fs, ModelLabeler("nsfw", Some(("nsfw", 0.9999))), &policy).await;
+        pass(
+            &db,
+            &fs,
+            ModelLabeler("nsfw", Some(("nsfw", 0.9999))),
+            &policy,
+        )
+        .await;
         assert!(!fs.get(&id).exists());
         let rows = db.list_label_deletions(None, 0, 10).await.unwrap();
         assert_eq!(rows.len(), 1);
@@ -1459,10 +1488,28 @@ mod tests {
         let id = add_owned(&db, &fs, b"combo once", ReviewState::None).await;
         let policy = combo(&["child+nsfw"], false);
 
-        pass(&db, &fs, ModelLabeler("nsfw", Some(("nsfw", 0.9999))), &policy).await;
-        pass(&db, &fs, ModelLabeler("qwen3.5", Some(("child", 0.92))), &policy).await;
+        pass(
+            &db,
+            &fs,
+            ModelLabeler("nsfw", Some(("nsfw", 0.9999))),
+            &policy,
+        )
+        .await;
+        pass(
+            &db,
+            &fs,
+            ModelLabeler("qwen3.5", Some(("child", 0.92))),
+            &policy,
+        )
+        .await;
         pass(&db, &fs, ModelLabeler("other", None), &policy).await;
-        pass(&db, &fs, ModelLabeler("qwen3.5", Some(("child", 0.92))), &policy).await;
+        pass(
+            &db,
+            &fs,
+            ModelLabeler("qwen3.5", Some(("child", 0.92))),
+            &policy,
+        )
+        .await;
         assert!(!fs.get(&id).exists());
         assert_eq!(db.list_label_deletions(None, 0, 10).await.unwrap().len(), 1);
     }
@@ -1476,8 +1523,20 @@ mod tests {
         let id = add_owned(&db, &fs, b"combo dry", ReviewState::None).await;
         let policy = combo(&["child+nsfw"], true);
 
-        pass(&db, &fs, ModelLabeler("nsfw", Some(("nsfw", 0.9999))), &policy).await;
-        pass(&db, &fs, ModelLabeler("qwen3.5", Some(("child", 0.92))), &policy).await;
+        pass(
+            &db,
+            &fs,
+            ModelLabeler("nsfw", Some(("nsfw", 0.9999))),
+            &policy,
+        )
+        .await;
+        pass(
+            &db,
+            &fs,
+            ModelLabeler("qwen3.5", Some(("child", 0.92))),
+            &policy,
+        )
+        .await;
         assert!(fs.get(&id).exists());
         assert!(!db.get_file(&id).await.unwrap().unwrap().banned);
         let rows = db.list_label_deletions(None, 0, 10).await.unwrap();
@@ -1498,7 +1557,13 @@ mod tests {
             .unwrap();
         let policy = combo(&["child+nsfw"], false);
 
-        pass(&db, &fs, ModelLabeler("qwen3.5", Some(("child", 0.92))), &policy).await;
+        pass(
+            &db,
+            &fs,
+            ModelLabeler("qwen3.5", Some(("child", 0.92))),
+            &policy,
+        )
+        .await;
         assert!(fs.get(&id).exists());
         assert!(!db.get_file(&id).await.unwrap().unwrap().banned);
         let rows = db.list_label_deletions(None, 0, 10).await.unwrap();
@@ -1516,14 +1581,37 @@ mod tests {
         let id = add_owned(&db, &fs, b"combo scoped", ReviewState::None).await;
         let policy = combo(&["qwen3.5:child+nsfw"], false);
 
-        pass(&db, &fs, ModelLabeler("nsfw", Some(("nsfw", 0.9999))), &policy).await;
-        pass(&db, &fs, ModelLabeler("qwen3.5", Some(("child", 0.92))), &policy).await;
+        pass(
+            &db,
+            &fs,
+            ModelLabeler("nsfw", Some(("nsfw", 0.9999))),
+            &policy,
+        )
+        .await;
+        pass(
+            &db,
+            &fs,
+            ModelLabeler("qwen3.5", Some(("child", 0.92))),
+            &policy,
+        )
+        .await;
         assert!(fs.get(&id).exists());
-        assert!(db.list_label_deletions(None, 0, 10).await.unwrap().is_empty());
+        assert!(
+            db.list_label_deletions(None, 0, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         let id2 = add_owned(&db, &fs, b"combo scoped hit", ReviewState::None).await;
         let policy = combo(&["qwen3.5:child"], false);
-        pass(&db, &fs, ModelLabeler("qwen3.5", Some(("child", 0.92))), &policy).await;
+        pass(
+            &db,
+            &fs,
+            ModelLabeler("qwen3.5", Some(("child", 0.92))),
+            &policy,
+        )
+        .await;
         assert!(!fs.get(&id2).exists());
     }
 
@@ -1543,7 +1631,9 @@ mod tests {
             (&unknown, "nsfw", "nsfw", None),
             (&unknown, "child", "qwen3.5", Some(0.92)),
         ] {
-            db.add_file_label(id, &stored(label, model, c)).await.unwrap();
+            db.add_file_label(id, &stored(label, model, c))
+                .await
+                .unwrap();
         }
         let policy = combo(&["child+nsfw"], true);
 
@@ -1554,7 +1644,12 @@ mod tests {
         want.sort();
         assert_eq!(ids, want);
         assert!(fs.get(&both).exists());
-        assert!(db.list_label_deletions(None, 0, 10).await.unwrap().is_empty());
+        assert!(
+            db.list_label_deletions(None, 0, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         let hits = sweep_and_delete(&db, &fs, &policy, true).await.unwrap();
         assert_eq!(hits.len(), 2);
@@ -1595,14 +1690,28 @@ mod tests {
         let db = test_db().await;
         let id = add_owned(&db, &fs, b"already banned", ReviewState::None).await;
         for (l, m) in [("nsfw", "nsfw"), ("child", "qwen3.5")] {
-            db.add_file_label(&id, &stored(l, m, Some(0.95))).await.unwrap();
+            db.add_file_label(&id, &stored(l, m, Some(0.95)))
+                .await
+                .unwrap();
         }
         db.ban_file(&id).await.unwrap();
-        LabelFiles::apply_stored_delete(&db, &fs, &id, "nsfw", &combo(&["child+nsfw"], false)).await;
-        assert!(db.list_label_deletions(None, 0, 10).await.unwrap().is_empty());
+        LabelFiles::apply_stored_delete(&db, &fs, &id, "nsfw", &combo(&["child+nsfw"], false))
+            .await;
+        assert!(
+            db.list_label_deletions(None, 0, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let missing = vec![9u8; 32];
-        LabelFiles::apply_stored_delete(&db, &fs, &missing, "nsfw", &combo(&["child+nsfw"], false)).await;
-        assert!(db.list_label_deletions(None, 0, 10).await.unwrap().is_empty());
+        LabelFiles::apply_stored_delete(&db, &fs, &missing, "nsfw", &combo(&["child+nsfw"], false))
+            .await;
+        assert!(
+            db.list_label_deletions(None, 0, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     async fn add(db: &Database, fs: &FileStore, content: &[u8], state: ReviewState) -> Vec<u8> {
